@@ -2,10 +2,11 @@
 
 namespace App\Services\Sla;
 
-use App\Services\Queue\TicketLogicOutboxService;
 use App\Models\Ticket;
 use App\Models\TicketEvent;
 use App\Services\FreshdeskGroupSyncService;
+use App\Services\Queue\TicketEventOrderService;
+use App\Services\Queue\TicketLogicOutboxService;
 use App\Services\Webhooks\FreshdeskEventNormalizer;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -16,8 +17,7 @@ class BatchTicketEventService
         private readonly FreshdeskEventNormalizer $eventNormalizer,
         private readonly TicketLogicOutboxService $logicOutbox,
         private readonly FreshdeskGroupSyncService $groupSync
-    ) {
-    }
+    ) {}
 
     public function ingest(array $events): array
     {
@@ -62,6 +62,7 @@ class BatchTicketEventService
             )),
             'results' => array_map(function (array $result): array {
                 unset($result['index']);
+
                 return $result;
             }, $results),
         ];
@@ -71,6 +72,7 @@ class BatchTicketEventService
     {
         $normalizedItems = array_map(function (array $item): array {
             $item['event'] = $this->eventNormalizer->normalize($item['event']);
+
             return $item;
         }, $items);
 
@@ -78,7 +80,7 @@ class BatchTicketEventService
         $incomingCreation = collect($normalizedItems)
             ->first(fn (array $item) => $item['event']['event_type'] === TicketEvent::EVENT_TICKET_CREATED);
 
-        if (!$ticket && !$incomingCreation) {
+        if (! $ticket && ! $incomingCreation) {
             return [
                 'accepted_count' => 0,
                 'replay_required' => false,
@@ -89,14 +91,10 @@ class BatchTicketEventService
             ];
         }
 
-        if (!$ticket) {
+        if (! $ticket) {
             $ticket = $this->createTicketFromEvent($ticketId, $incomingCreation['event']);
         }
 
-        $latestProcessedAt = TicketEvent::query()
-            ->where('ticket_id', $ticketId)
-            ->where('status', TicketEvent::STATUS_PROCESSED)
-            ->max('event_timestamp');
         $hasBaseline = TicketEvent::query()
             ->where('ticket_id', $ticketId)
             ->where('event_type', TicketEvent::EVENT_TICKET_CREATED)
@@ -109,13 +107,6 @@ class BatchTicketEventService
         foreach ($normalizedItems as $item) {
             $event = $item['event'];
             $eventAt = Carbon::parse($event['event_timestamp']);
-            $isLate = $latestProcessedAt !== null && $eventAt->lt(Carbon::parse($latestProcessedAt));
-
-            if ($isLate && !$hasBaseline) {
-                $results[] = $this->result($item, 'rejected', null, 'late_event_without_ticket_created_baseline');
-                continue;
-            }
-
             $actor = $event['conversation_data']['actor_id'] ?? 'none';
             $idempotencyKey = TicketEvent::makeIdempotencyKey(
                 $ticketId,
@@ -124,7 +115,7 @@ class BatchTicketEventService
                 $actor
             );
             $eventData = ['ticket_data' => $event['ticket_data'] ?? []];
-            if (!empty($event['conversation_data'])) {
+            if (! empty($event['conversation_data'])) {
                 $eventData['conversation_data'] = $event['conversation_data'];
             }
 
@@ -142,12 +133,23 @@ class BatchTicketEventService
 
             if ($inserted === 0) {
                 $results[] = $this->result($item, 'duplicate', $idempotencyKey);
+
                 continue;
             }
 
             $insertedEvent = TicketEvent::query()
                 ->where('idempotency_key', $idempotencyKey)
                 ->firstOrFail();
+            $isLate = app(TicketEventOrderService::class)
+                ->hasProcessedSuccessor($insertedEvent);
+
+            if ($isLate && ! $hasBaseline) {
+                $insertedEvent->delete();
+                $results[] = $this->result($item, 'rejected', null, 'late_event_without_ticket_created_baseline');
+
+                continue;
+            }
+
             $this->logicOutbox->requestForEvent($insertedEvent, $isLate);
 
             $acceptedCount++;

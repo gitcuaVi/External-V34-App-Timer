@@ -13,12 +13,22 @@ use App\Services\FreshdeskApiService;
 use App\Services\Sla\AppTimerSyncService;
 use App\Services\Sla\PriorityChangedHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use ReflectionMethod;
 use Tests\TestCase;
 
 class PriorityExtraTimeCalculationTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Http::fake([
+            '*' => Http::response(['success' => true, 'tags' => []], 200),
+        ]);
+    }
 
     public function test_upgrade_calculation_is_stored_without_mutating_live_due_dates_or_freshdesk_outbox(): void
     {
@@ -339,7 +349,7 @@ class PriorityExtraTimeCalculationTest extends TestCase
     {
         return TicketEvent::create([
             'ticket_id' => $ticket->ticket_id,
-            'idempotency_key' => hash('sha256', $ticket->ticket_id . $type . $at),
+            'idempotency_key' => hash('sha256', $ticket->ticket_id.$type.$at),
             'event_type' => $type,
             'event_data' => [
                 'ticket_data' => [

@@ -2,17 +2,17 @@
 
 namespace App\Services\Sla;
 
-use App\Models\TicketEvent;
-use App\Models\Ticket;
 use App\Models\FreshdeskOutboundOperation;
 use App\Models\SlaPolicy;
+use App\Models\Ticket;
 use App\Models\TicketDueDateChange;
+use App\Models\TicketEvent;
+use App\Models\TicketFirstResponseMetric;
 use App\Models\TicketSlaStage;
 use App\Models\TicketSlaStageMetric;
 use App\Models\TicketTtrMetric;
-use App\Models\TicketFirstResponseMetric;
-use Illuminate\Support\Facades\Log;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Log;
 
 /**
  * DueDateChangedHandler — Xử lý sự kiện thay đổi Due Date.
@@ -31,8 +31,11 @@ use Carbon\Carbon;
 class DueDateChangedHandler
 {
     protected TimerService $timerService;
+
     protected SlaInitializationService $initService;
+
     protected TimelineService $timelineService;
+
     protected SlaStageService $stageService;
 
     public function __construct(
@@ -44,7 +47,7 @@ class DueDateChangedHandler
         $this->timerService = $timerService;
         $this->initService = $initService;
         $this->timelineService = $timelineService;
-        $this->stageService = $stageService ?? new SlaStageService();
+        $this->stageService = $stageService ?? new SlaStageService;
     }
 
     /**
@@ -58,10 +61,11 @@ class DueDateChangedHandler
             ->where('trigger_type', 'due_date_change')
             ->where('opened_by_event_id', $event->id)
             ->exists()) {
-            Log::info("DueDateChangedHandler: bỏ qua vì event due_date_change đã được xử lý", [
+            Log::info('DueDateChangedHandler: bỏ qua vì event due_date_change đã được xử lý', [
                 'ticket_id' => $ticketId,
                 'event_id' => $event->id,
             ]);
+
             return;
         }
 
@@ -77,7 +81,7 @@ class DueDateChangedHandler
             $newTicketType = $newTicketType === '' ? null : $newTicketType;
 
             if ($ticket->ticket_type !== $newTicketType) {
-                Log::info("DueDateChangedHandler: ticket_type thay đổi", [
+                Log::info('DueDateChangedHandler: ticket_type thay đổi', [
                     'ticket_id' => $ticketId,
                     'old_type' => $ticket->ticket_type,
                     'new_type' => $newTicketType,
@@ -93,12 +97,13 @@ class DueDateChangedHandler
         $oldDue = $ttrMetric->latest_due_date_ttr ? Carbon::parse($ttrMetric->latest_due_date_ttr) : null;
         $newDueRaw = $ticketData['due_by']
             ?? (collect($changes)->firstWhere('field', 'due_by')['new_value'] ?? null);
-        if (!$newDueRaw) {
-            Log::warning("DueDateChangedHandler: thiếu giá trị due_by mới", ['ticket_id' => $ticketId]);
+        if (! $newDueRaw) {
+            Log::warning('DueDateChangedHandler: thiếu giá trị due_by mới', ['ticket_id' => $ticketId]);
+
             return;
         }
         $newDue = Carbon::parse($newDueRaw);
-        $dueChanged = !$oldDue || !$oldDue->equalTo($newDue);
+        $dueChanged = ! $oldDue || ! $oldDue->equalTo($newDue);
 
         if (! $dueChanged) {
             if ($ticket->isDirty()) {
@@ -119,20 +124,20 @@ class DueDateChangedHandler
             ?? (collect($changes)->firstWhere('field', 'frDueBy')['new_value'] ?? null);
         $newFrDue = $newFrDueRaw ? Carbon::parse($newFrDueRaw) : null;
 
-        Log::info("DueDateChangedHandler: due_by thay đổi", [
+        Log::info('DueDateChangedHandler: due_by thay đổi', [
             'ticket_id' => $ticketId,
-            'old_due'   => $oldDue?->toIso8601String(),
-            'new_due'   => $newDue->toIso8601String(),
+            'old_due' => $oldDue?->toIso8601String(),
+            'new_due' => $newDue->toIso8601String(),
         ]);
 
-        if (!$ttrMetric->original_due_date_ttr) {
+        if (! $ttrMetric->original_due_date_ttr) {
             $ttrMetric->original_due_date_ttr = $ttrMetric->latest_due_date_ttr;
         }
 
         $ttrMetric->latest_due_date_ttr = $newDue;
         if ($newFrDue
-            && !$rtMetric->hasFirstResponse()
-            && !in_array($rtMetric->status, ['ended_replied', 'ended_closed_no_reply'], true)) {
+            && ! $rtMetric->hasFirstResponse()
+            && ! in_array($rtMetric->status, ['ended_replied', 'ended_closed_no_reply'], true)) {
             $rtMetric->latest_due_date_rt = $newFrDue;
         }
 
@@ -178,6 +183,45 @@ class DueDateChangedHandler
         $ttrMetric->save();
         $rtMetric->save();
 
+        // A Freshdesk SLA recalculation after Priority/SLA Type changes emits a
+        // due_date_changed webhook too. It is only a deadline reconciliation:
+        // it must not be counted as an Agent Change Due Date, checkpoint the
+        // priority stage, create another stage, or switch processing mode.
+        if ($previousProcessingMode === 'priority-driven' && ! $isAppDueDateChange) {
+            $calculationPolicy = SlaPolicy::getPolicy(
+                (string) $ticket->ticket_type,
+                (string) $ticket->priority
+            );
+
+            $this->recalculateSlaOnDueDateChange(
+                $ticket,
+                $oldDue,
+                $newDue,
+                $eventAt,
+                $calculationPolicy,
+                $ttrMetric,
+                $rtMetric
+            );
+
+            if ($calculationPolicy) {
+                app(PriorityChangedHandler::class)
+                    ->reconcileOpenPriorityStagePolicy($ticket, $calculationPolicy);
+            }
+
+            $ticket->save();
+            $this->appendDueDateTimeline($ticket, $event, $newDue, $rtMetric);
+
+            Log::info('DueDateChangedHandler: reconciled system SLA deadline without opening a stage', [
+                'ticket_id' => $ticketId,
+                'priority' => $ticket->priority,
+                'ticket_type' => $ticket->ticket_type,
+                'sla_policy_id' => $calculationPolicy?->id,
+                'new_due' => $newDue->toIso8601String(),
+            ]);
+
+            return;
+        }
+
         $calculationPolicy = $this->resolvePolicyBeforeFirstDueDate($ticket, $event, $eventAt, $ticketData);
         $this->recalculateSlaOnDueDateChange($ticket, $oldDue, $newDue, $eventAt, $calculationPolicy, $ttrMetric, $rtMetric);
 
@@ -195,17 +239,40 @@ class DueDateChangedHandler
             $rtMetric
         );
 
-        $this->timelineService->appendTicketEventLog($ticket, 'd', $newDue->format('Y-m-d\TH:i:s\Z'), $event->event_timestamp, null, $event);
+        $this->appendDueDateTimeline($ticket, $event, $newDue, $rtMetric);
+
+        Log::info('DueDateChangedHandler: hoàn thành', [
+            'ticket_id' => $ticketId,
+            'original_due' => $ttrMetric->original_due_date_ttr,
+            'new_due' => $newDue->toIso8601String(),
+        ]);
+    }
+
+    private function appendDueDateTimeline(
+        Ticket $ticket,
+        TicketEvent $event,
+        Carbon $newDue,
+        TicketFirstResponseMetric $rtMetric
+    ): void {
+        $this->timelineService->appendTicketEventLog(
+            $ticket,
+            'd',
+            $newDue->format('Y-m-d\TH:i:s\Z'),
+            $event->event_timestamp,
+            null,
+            $event
+        );
 
         if ($rtMetric->latest_due_date_rt) {
-            $this->timelineService->appendTicketEventLog($ticket, 'fr', $rtMetric->latest_due_date_rt->format('Y-m-d\TH:i:s\Z'), $event->event_timestamp, null, $event);
+            $this->timelineService->appendTicketEventLog(
+                $ticket,
+                'fr',
+                $rtMetric->latest_due_date_rt->format('Y-m-d\TH:i:s\Z'),
+                $event->event_timestamp,
+                null,
+                $event
+            );
         }
-
-        Log::info("DueDateChangedHandler: hoàn thành", [
-            'ticket_id'        => $ticketId,
-            'original_due'     => $ttrMetric->original_due_date_ttr,
-            'new_due'          => $newDue->toIso8601String(),
-        ]);
     }
 
     private function findAppDueDateOperation(int $ticketId, Carbon $newDue): ?FreshdeskOutboundOperation
@@ -276,7 +343,7 @@ class DueDateChangedHandler
     ): void {
         $policy = $calculationPolicy
             ?? SlaPolicy::getPolicy((string) $ticket->ticket_type, (string) $ticket->priority);
-        if (!$policy || !$oldDue) {
+        if (! $policy || ! $oldDue) {
             return;
         }
 
@@ -337,9 +404,9 @@ class DueDateChangedHandler
                     ->latest('created_at')
                     ->first();
 
-            if ($recentOp && !empty($recentOp->payload['agent_name'])) {
+            if ($recentOp && ! empty($recentOp->payload['agent_name'])) {
                 $agentName = (string) $recentOp->payload['agent_name'];
-                if ($agentId === 0 && !empty($recentOp->payload['agent_id'])) {
+                if ($agentId === 0 && ! empty($recentOp->payload['agent_id'])) {
                     $agentId = (int) $recentOp->payload['agent_id'];
                 }
             }
@@ -380,25 +447,27 @@ class DueDateChangedHandler
         ?TicketFirstResponseMetric $rtMetric = null
     ): void {
         $ttrMetric ??= $ticket->getOrCreateTtrMetric();
-        if (!$ticket->fd_created_at || !$ttrMetric->latest_due_date_ttr) {
+        if (! $ticket->fd_created_at || ! $ttrMetric->latest_due_date_ttr) {
             return;
         }
 
         $config = $calculationPolicy
             ?? SlaPolicy::getPolicy((string) $ticket->ticket_type, (string) $ticket->priority);
 
-        if (!$config) return;
+        if (! $config) {
+            return;
+        }
 
         if ($ttrMetric->processing_mode === 'due-driven' && $oldDue) {
             $diffSeconds = $newDue->timestamp - $oldDue->timestamp;
             $oldTotal = (int) $ttrMetric->total_seconds;
             $ttrMetric->total_seconds = max(0, $oldTotal + $diffSeconds);
 
-            Log::info("DueDateChangedHandler: Cập nhật ttr_total theo công thức App", [
+            Log::info('DueDateChangedHandler: Cập nhật ttr_total theo công thức App', [
                 'ticket_id' => $ticket->ticket_id,
-                'old_ttr'   => $oldTotal,
-                'diff'      => $diffSeconds,
-                'new_ttr'   => $ttrMetric->total_seconds,
+                'old_ttr' => $oldTotal,
+                'diff' => $diffSeconds,
+                'new_ttr' => $ttrMetric->total_seconds,
             ]);
         } else {
             $createdAt = Carbon::parse($ticket->fd_created_at);
@@ -417,14 +486,14 @@ class DueDateChangedHandler
         );
 
         $rtMetric ??= $ticket->getOrCreateFirstResponseMetric();
-        if (!$rtMetric->hasFirstResponse() && !in_array($rtMetric->status, ['ended_replied', 'ended_closed_no_reply'], true)) {
+        if (! $rtMetric->hasFirstResponse() && ! in_array($rtMetric->status, ['ended_replied', 'ended_closed_no_reply'], true)) {
             $rtMetric->total_seconds = $config->rt_seconds;
             $this->timerService->recalculateRtMetrics($rtMetric);
             $rtMetric->save();
 
-            Log::info("DueDateChangedHandler: Cập nhật rt_total theo config mới", [
+            Log::info('DueDateChangedHandler: Cập nhật rt_total theo config mới', [
                 'ticket_id' => $ticket->ticket_id,
-                'rt_total'  => $config->rt_seconds,
+                'rt_total' => $config->rt_seconds,
             ]);
         }
     }
@@ -512,7 +581,7 @@ class DueDateChangedHandler
 
         // 2.4. Chỉ fallback về $ticket->priority khi toàn bộ lịch sử thiếu dữ liệu và phải ghi warning log
         if ($resolvedPriority === null) {
-            Log::warning("DueDateChangedHandler: Toàn bộ lịch sử thiếu dữ liệu Priority, fallback về ticket->priority", [
+            Log::warning('DueDateChangedHandler: Toàn bộ lịch sử thiếu dữ liệu Priority, fallback về ticket->priority', [
                 'ticket_id' => $ticket->ticket_id,
                 'fallback_priority' => $ticket->priority,
             ]);
@@ -538,7 +607,7 @@ class DueDateChangedHandler
             }
         }
 
-        if (!$policy) {
+        if (! $policy) {
             $policy = SlaPolicy::getPolicy((string) $ticket->ticket_type, (string) $resolvedPriority);
         }
 
