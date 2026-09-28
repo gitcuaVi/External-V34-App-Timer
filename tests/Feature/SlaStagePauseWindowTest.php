@@ -10,11 +10,21 @@ use App\Models\TicketSlaStageMetric;
 use App\Services\Sla\SlaStageService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 class SlaStagePauseWindowTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Http::fake([
+            '*' => Http::response(['success' => true, 'tags' => []], 200),
+        ]);
+    }
 
     public function test_pause_before_stage_open_is_not_added_to_stage_due_date(): void
     {

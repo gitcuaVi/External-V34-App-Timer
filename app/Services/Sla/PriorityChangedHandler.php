@@ -22,17 +22,17 @@ class PriorityChangedHandler
         private readonly TimelineService $timelineService,
         private readonly SlaStageService $stageService,
         private readonly FreshdeskApiService $freshdeskService
-    ) {
-    }
+    ) {}
 
     public function handle(int $ticketId, array $ticketData, array $changes, TicketEvent $event): void
     {
         $priorityChange = collect($changes)->firstWhere('field', 'priority');
-        if (!$priorityChange) {
+        if (! $priorityChange) {
             Log::warning('PriorityChangedHandler: priority change is missing', [
                 'ticket_id' => $ticketId,
                 'event_id' => $event->id,
             ]);
+
             return;
         }
 
@@ -59,11 +59,12 @@ class PriorityChangedHandler
         $this->initService->ensureSlaInitialized($ticket);
 
         $policy = SlaPolicy::getPolicy((string) $ticket->ticket_type, $newPriority);
-        if (!$policy) {
+        if (! $policy) {
             Log::warning('PriorityChangedHandler: SLA policy is missing', [
                 'ticket_id' => $ticketId,
                 'priority' => $newPriority,
             ]);
+
             return;
         }
 
@@ -162,6 +163,108 @@ class PriorityChangedHandler
         ]);
     }
 
+    /**
+     * Rebuild the still-open priority stage when a companion Freshdesk SLA
+     * webhook supplies the final ticket type after the priority event.
+     *
+     * Freshdesk can emit priority_changed first and then a system-generated
+     * due_date_changed event for the same logical update. That second event is
+     * not a business Change Due Date and must not create another SLA stage.
+     */
+    public function reconcileOpenPriorityStagePolicy(Ticket $ticket, SlaPolicy $policy): ?TicketSlaStage
+    {
+        $stage = $ticket->slaStages()
+            ->whereNull('checkpoint_at')
+            ->where('trigger_type', 'priority_change')
+            ->with(['metrics', 'openedByEvent'])
+            ->latest('sequence_number')
+            ->first();
+
+        if (! $stage || $stage->processing_mode !== 'priority-driven') {
+            return null;
+        }
+
+        $currentPriority = (string) $ticket->priority;
+        if ((int) $stage->sla_policy_id === (int) $policy->id
+            && $stage->priority === $currentPriority) {
+            return $stage;
+        }
+
+        $openedEvent = $stage->openedByEvent;
+        $priorityChange = collect($openedEvent?->getFieldChanges() ?? [])->firstWhere('field', 'priority');
+        $oldPriority = $this->initService->normalizePriority(
+            $priorityChange['old_value'] ?? $stage->priority
+        );
+        $newPriority = $this->initService->normalizePriority($currentPriority);
+        $previousStage = $ticket->slaStages()
+            ->where('sequence_number', '<', $stage->sequence_number)
+            ->with('metrics')
+            ->latest('sequence_number')
+            ->first();
+        $changedAt = Carbon::parse($stage->opened_at);
+        $direction = $this->priorityDirection($oldPriority, $newPriority);
+        $ttr = $ticket->getOrCreateTtrMetric();
+        $rt = $ticket->getOrCreateFirstResponseMetric();
+
+        $stage->metrics()->delete();
+        $stage->update([
+            'sla_policy_id' => $policy->id,
+            'priority' => $newPriority,
+        ]);
+
+        $this->storeCalculatedMetric(
+            $stage,
+            $ticket,
+            $previousStage,
+            'ttr',
+            (int) $policy->total_seconds,
+            (int) $ttr->used_seconds,
+            (int) $ttr->total_seconds,
+            $ttr->latest_due_date_ttr ? Carbon::parse($ttr->latest_due_date_ttr) : null,
+            $direction,
+            $changedAt
+        );
+
+        if ($rt->hasFirstResponse() || in_array($rt->status, ['ended_replied', 'ended_closed_no_reply'], true)) {
+            TicketSlaStageMetric::create([
+                'ticket_sla_stage_id' => $stage->id,
+                'metric_type' => 'rt',
+                'sla_goal_seconds' => (int) $policy->rt_seconds,
+                'used_before_seconds' => (int) $rt->used_seconds,
+                'effective_sla_seconds' => 0,
+                'extra_time_granted_seconds' => 0,
+                'eligibility_status' => 'not_applicable',
+                'old_due_at' => $rt->latest_due_date_rt,
+                'standard_due_at' => $rt->latest_due_date_rt,
+                'adjusted_due_at' => $rt->latest_due_date_rt,
+                'metric_result' => 'not_applicable',
+                'result_reason' => 'first_response_already_completed',
+            ]);
+        } else {
+            $this->storeCalculatedMetric(
+                $stage,
+                $ticket,
+                $previousStage,
+                'rt',
+                (int) $policy->rt_seconds,
+                (int) $rt->used_seconds,
+                (int) $rt->total_seconds,
+                $rt->latest_due_date_rt ? Carbon::parse($rt->latest_due_date_rt) : null,
+                $direction,
+                $changedAt
+            );
+        }
+
+        Log::info('PriorityChangedHandler: reconciled open priority stage policy', [
+            'ticket_id' => $ticket->ticket_id,
+            'stage_id' => $stage->id,
+            'priority' => $newPriority,
+            'sla_policy_id' => $policy->id,
+        ]);
+
+        return $stage->fresh('metrics');
+    }
+
     private function storeCalculatedMetric(
         TicketSlaStage $stage,
         Ticket $ticket,
@@ -188,7 +291,7 @@ class PriorityChangedHandler
         $baseRemaining = max(0, $newGoal - $usedNow);
         $extraTime = 0;
         $eligibility = 'not_applicable';
-        $reason = $direction . '_priority';
+        $reason = $direction.'_priority';
 
         if ($direction === 'upgrade') {
             $eligibility = $wasFailed || $previousRemaining === 0 ? 'ineligible' : 'eligible';
