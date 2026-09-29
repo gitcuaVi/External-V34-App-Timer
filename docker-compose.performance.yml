@@ -1,0 +1,74 @@
+services:
+    app:
+        environment:
+            FRESHDESK_BASE_URL: ${PERF_FRESHDESK_BASE_URL:-http://freshdesk-mock:8080}
+
+    ticket-logic-worker:
+        environment:
+            FRESHDESK_BASE_URL: ${PERF_FRESHDESK_BASE_URL:-http://freshdesk-mock:8080}
+
+    freshdesk-ingest-worker:
+        environment:
+            FRESHDESK_BASE_URL: ${PERF_FRESHDESK_BASE_URL:-http://freshdesk-mock:8080}
+
+    freshdesk-outbound-worker:
+        environment:
+            FRESHDESK_BASE_URL: ${PERF_FRESHDESK_BASE_URL:-http://freshdesk-mock:8080}
+
+    durable-dispatcher:
+        environment:
+            FRESHDESK_BASE_URL: ${PERF_FRESHDESK_BASE_URL:-http://freshdesk-mock:8080}
+
+    freshdesk-mock:
+        image: python:3.12-alpine
+        restart: unless-stopped
+        init: true
+        working_dir: /mock
+        command: ["python", "/mock/server.py"]
+        environment:
+            MOCK_HOST: 0.0.0.0
+            MOCK_PORT: 8080
+            MOCK_MODE: ${PERF_MOCK_MODE:-fast}
+            MOCK_FAST_DELAY_MS: ${PERF_MOCK_FAST_DELAY_MS:-50}
+            MOCK_SLOW_DELAY_MS: ${PERF_MOCK_SLOW_DELAY_MS:-3000}
+        volumes:
+            - ./performance/mock-freshdesk/server.py:/mock/server.py:ro
+        healthcheck:
+            test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/__health', timeout=2)"]
+            interval: 10s
+            timeout: 3s
+            retries: 5
+        networks:
+            - timer-v34-network
+        profiles: ["performance"]
+
+    k6:
+        image: ${K6_IMAGE:-grafana/k6:latest}
+        init: true
+        depends_on:
+            freshdesk-mock:
+                condition: service_healthy
+            webserver:
+                condition: service_healthy
+        environment:
+            BASE_URL: ${PERF_BASE_URL:-http://webserver}
+            WEBHOOK_USER: ${FRESHDESK_WEBHOOK_USER:-admin}
+            WEBHOOK_PASSWORD: ${FRESHDESK_WEBHOOK_PASSWORD:-}
+            RUN_ID: ${PERF_RUN_ID:-local}
+            TEST_CASE: ${PERF_TEST_CASE:-ticket_created}
+            LOAD_PROFILE: ${PERF_LOAD_PROFILE:-smoke}
+            RATE: ${PERF_RATE:-1}
+            DURATION: ${PERF_DURATION:-1m}
+            STEP_DURATION: ${PERF_STEP_DURATION:-5m}
+            BASE_TICKET_ID: ${PERF_BASE_TICKET_ID:-9000000000}
+            TICKET_TYPE: ${PERF_TICKET_TYPE:-VVIP SLA}
+            GROUP_ID: ${PERF_GROUP_ID:-}
+            FLOW_WAIT_SECONDS: ${PERF_FLOW_WAIT_SECONDS:-2}
+            DUPLICATE_COUNT: ${PERF_DUPLICATE_COUNT:-5}
+        command: ["run", "/scripts/webhook.js"]
+        volumes:
+            - ./performance/k6:/scripts:ro
+            - ./performance/results:/results
+        networks:
+            - timer-v34-network
+        profiles: ["performance"]

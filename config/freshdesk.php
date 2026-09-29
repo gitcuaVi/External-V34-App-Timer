@@ -9,6 +9,7 @@ return [
     */
 
     'domain' => env('FRESHDESK_DOMAIN'),
+    'base_url' => env('FRESHDESK_BASE_URL'),
     'api_key' => env('FRESHDESK_API_KEY'),
     'timezone' => env('FRESHDESK_TIMEZONE', 'Asia/Ho_Chi_Minh'),
 
