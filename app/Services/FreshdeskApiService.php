@@ -13,17 +13,12 @@ use RuntimeException;
 class FreshdeskApiService
 {
     protected string $domain;
-    protected string $baseUrl;
     protected string $apiKey;
     protected ?array $lastErrorContext = null;
 
     public function __construct(private readonly FreshdeskApiRateLimiter $rateLimiter)
     {
         $this->domain = (string) config('freshdesk.domain', '');
-        $configuredBaseUrl = trim((string) config('freshdesk.base_url', ''));
-        $this->baseUrl = $configuredBaseUrl !== ''
-            ? rtrim($configuredBaseUrl, '/')
-            : ($this->domain !== '' ? "https://{$this->domain}" : '');
         $this->apiKey = (string) config('freshdesk.api_key', '');
     }
 
@@ -123,7 +118,7 @@ class FreshdeskApiService
      */
     public function refreshGroupMappings(): array
     {
-        if (empty($this->baseUrl) || empty($this->apiKey)) {
+        if (empty($this->domain) || empty($this->apiKey)) {
             Log::warning('Freshdesk API credentials not configured, skipping group refresh', [
                 'domain' => $this->domain,
                 'has_api_key' => !empty($this->apiKey),
@@ -131,7 +126,7 @@ class FreshdeskApiService
             throw new RuntimeException('Freshdesk API credentials are not configured.');
         }
 
-        $url = $this->endpoint('/api/v2/ticket_fields?type=default_group');
+        $url = "https://{$this->domain}/api/v2/ticket_fields?type=default_group";
 
         Log::info("FreshdeskApiService: Calling API to refresh groups", ['url' => $url]);
         $this->rateLimiter->acquire('refresh_group_mappings');
@@ -240,11 +235,11 @@ class FreshdeskApiService
      */
     public function getTicket(int $ticketId): ?array
     {
-        if (empty($this->baseUrl) || empty($this->apiKey)) {
+        if (empty($this->domain) || empty($this->apiKey)) {
             return null;
         }
 
-        $url = $this->endpoint("/api/v2/tickets/{$ticketId}");
+        $url = "https://{$this->domain}/api/v2/tickets/{$ticketId}";
         $this->rateLimiter->acquire('get_ticket');
 
         $response = Http::withBasicAuth($this->apiKey, 'X')
@@ -283,7 +278,7 @@ class FreshdeskApiService
      */
     public function createTicket(array $payload): ?array
     {
-        if (empty($this->baseUrl) || empty($this->apiKey)) {
+        if (empty($this->domain) || empty($this->apiKey)) {
             $this->lastErrorContext = [
                 'action' => 'create_ticket',
                 'reason' => 'config_missing',
@@ -294,7 +289,7 @@ class FreshdeskApiService
             return null;
         }
 
-        $url = $this->endpoint('/api/v2/tickets');
+        $url = "https://{$this->domain}/api/v2/tickets";
         $this->rateLimiter->acquire('create_ticket');
 
         try {
@@ -339,7 +334,7 @@ class FreshdeskApiService
      */
     public function findTicketByOperationMarker(string $marker): ?array
     {
-        if (empty($this->baseUrl) || empty($this->apiKey)) {
+        if (empty($this->domain) || empty($this->apiKey)) {
             throw new \RuntimeException('Freshdesk credentials are missing.');
         }
 
@@ -347,7 +342,7 @@ class FreshdeskApiService
 
         $response = Http::withBasicAuth($this->apiKey, 'X')
             ->timeout(30)
-            ->get($this->endpoint('/api/v2/search/tickets'), [
+            ->get("https://{$this->domain}/api/v2/search/tickets", [
                 'query' => "\"tag:'{$marker}'\"",
             ]);
 
@@ -366,12 +361,12 @@ class FreshdeskApiService
      */
     public function addTicketNote(int $ticketId, string $body, bool $private = true): bool
     {
-        if (empty($this->baseUrl) || empty($this->apiKey)) {
+        if (empty($this->domain) || empty($this->apiKey)) {
             Log::error("Failed to add note to ticket {$ticketId}", ['reason' => 'missing_credentials']);
             return false;
         }
 
-        $url = $this->endpoint("/api/v2/tickets/{$ticketId}/notes");
+        $url = "https://{$this->domain}/api/v2/tickets/{$ticketId}/notes";
         $this->rateLimiter->acquire('add_ticket_note');
 
         $payload = [
@@ -478,7 +473,7 @@ class FreshdeskApiService
      */
     public function updateTicket(int $ticketId, array $payload): bool
     {
-        if (empty($this->baseUrl) || empty($this->apiKey)) {
+        if (empty($this->domain) || empty($this->apiKey)) {
             $this->lastErrorContext = [
                 'provider' => 'freshdesk',
                 'action' => 'update_ticket',
@@ -491,7 +486,7 @@ class FreshdeskApiService
             return false;
         }
 
-        $url = $this->endpoint("/api/v2/tickets/{$ticketId}");
+        $url = "https://{$this->domain}/api/v2/tickets/{$ticketId}";
         $this->rateLimiter->acquire('update_ticket');
 
         try {
@@ -534,11 +529,6 @@ class FreshdeskApiService
         Log::error("Failed to update ticket on Freshdesk", $this->lastErrorContext);
 
         return false;
-    }
-
-    protected function endpoint(string $path): string
-    {
-        return $this->baseUrl.'/'.ltrim($path, '/');
     }
 
     protected function isRetryableStatus(int $status): bool
