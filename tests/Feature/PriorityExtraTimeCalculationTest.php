@@ -9,15 +9,26 @@ use App\Models\TicketDueDateChange;
 use App\Models\TicketEvent;
 use App\Models\TicketSlaStage;
 use App\Models\TicketSlaStageMetric;
+use App\Services\FreshdeskApiService;
 use App\Services\Sla\AppTimerSyncService;
 use App\Services\Sla\PriorityChangedHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use ReflectionMethod;
 use Tests\TestCase;
 
 class PriorityExtraTimeCalculationTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Http::fake([
+            '*' => Http::response(['success' => true, 'tags' => []], 200),
+        ]);
+    }
 
     public function test_upgrade_calculation_is_stored_without_mutating_live_due_dates_or_freshdesk_outbox(): void
     {
@@ -134,6 +145,36 @@ class PriorityExtraTimeCalculationTest extends TestCase
         $this->assertSame('not_applicable', $metric->eligibility_status);
         $this->assertSame(3000, $metric->effective_sla_seconds);
         $this->assertSame('2026-08-10T09:00:00+00:00', $metric->adjusted_due_at->toIso8601String());
+    }
+
+    public function test_downgrade_after_ttr_stage_failure_adds_has_stage_fail_sla_tag(): void
+    {
+        [$ticket, $event] = $this->priorityScenario(
+            oldPriority: 'Urgent',
+            newPriority: 'High',
+            oldTtrGoal: 2400,
+            newTtrGoal: 3600,
+            ttrUsed: 2400,
+            oldRtGoal: 1200,
+            newRtGoal: 1800,
+            rtUsed: 300,
+            oldTtrDue: '2026-08-10T08:05:00Z',
+            oldRtDue: '2026-08-10T08:20:00Z',
+            changedAt: '2026-08-10T08:10:00Z'
+        );
+
+        $freshdesk = $this->mock(FreshdeskApiService::class);
+        $freshdesk->shouldReceive('addTagToTicket')
+            ->once()
+            ->with($ticket->ticket_id, 'has_stage_fail_SLA')
+            ->andReturnTrue();
+
+        app(PriorityChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $event->getTicketData(),
+            $event->getFieldChanges(),
+            $event
+        );
     }
 
     public function test_due_driven_and_completed_first_response_are_recorded_without_extra_time(): void
@@ -308,7 +349,7 @@ class PriorityExtraTimeCalculationTest extends TestCase
     {
         return TicketEvent::create([
             'ticket_id' => $ticket->ticket_id,
-            'idempotency_key' => hash('sha256', $ticket->ticket_id . $type . $at),
+            'idempotency_key' => hash('sha256', $ticket->ticket_id.$type.$at),
             'event_type' => $type,
             'event_data' => [
                 'ticket_data' => [

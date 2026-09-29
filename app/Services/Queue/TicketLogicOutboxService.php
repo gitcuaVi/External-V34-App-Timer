@@ -2,9 +2,9 @@
 
 namespace App\Services\Queue;
 
+use App\Models\FreshdeskOutboundOperation;
 use App\Models\TicketEvent;
 use App\Models\TicketLogicOutbox;
-use App\Models\FreshdeskOutboundOperation;
 use Illuminate\Support\Facades\DB;
 
 class TicketLogicOutboxService
@@ -16,7 +16,7 @@ class TicketLogicOutboxService
             ->lockForUpdate()
             ->first();
 
-        if (!$outbox) {
+        if (! $outbox) {
             $outbox = TicketLogicOutbox::create([
                 'ticket_id' => $event->ticket_id,
                 'state' => 'ready',
@@ -31,7 +31,7 @@ class TicketLogicOutboxService
         $generation = $outbox->requested_generation + 1;
         $enteringReplay = $replay
             && $outbox->dispatch_kind !== 'replay'
-            && !str_starts_with($outbox->state, 'replay_')
+            && ! str_starts_with($outbox->state, 'replay_')
             && $outbox->state !== 'replaying';
         $replayRequested = $replay || $outbox->dispatch_kind === 'replay';
         $idle = in_array($outbox->state, ['completed', 'blocked'], true);
@@ -59,7 +59,7 @@ class TicketLogicOutboxService
 
         $event->forceFill([
             'logic_generation' => $generation,
-            'source_order_key' => $this->sourceOrderKey($event),
+            'source_order_key' => app(TicketEventOrderService::class)->sourceOrderKey($event),
         ])->save();
 
         return $outbox;
@@ -80,15 +80,5 @@ class TicketLogicOutboxService
                 $this->requestForEvent($event, $replay);
             }
         });
-    }
-
-    private function sourceOrderKey(TicketEvent $event): string
-    {
-        $actor = data_get($event->event_data, 'conversation_data.actor_id', 'none');
-        return implode('|', [
-            $event->event_timestamp->utc()->format('Y-m-d\TH:i:s.u\Z'),
-            str_pad((string) array_search($event->event_type, TicketEvent::SUPPORTED_EVENT_TYPES, true), 3, '0', STR_PAD_LEFT),
-            hash('sha256', (string) $actor.'|'.$event->idempotency_key),
-        ]);
     }
 }

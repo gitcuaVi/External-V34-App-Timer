@@ -3,17 +3,18 @@
 namespace App\Http\Controllers;
 
 use App\Exceptions\InvalidWebhookPayloadException;
-use App\Models\FreshdeskGroup;
-use App\Models\TicketEvent;
-use App\Models\Ticket;
-use App\Services\FreshdeskApiService;
-use App\Services\FreshdeskGroupSyncService;
-use App\Services\Sla\BatchTicketEventService;
-use App\Services\Webhooks\FreshdeskEventNormalizer;
-use App\Services\Webhooks\DurableWebhookSpool;
-use App\Services\Queue\TicketLogicOutboxService;
 use App\Http\Requests\BatchFreshdeskWebhookRequest;
 use App\Http\Requests\FreshdeskWebhookRequest;
+use App\Models\Ticket;
+use App\Models\TicketEvent;
+use App\Models\TicketLogicOutbox;
+use App\Services\FreshdeskApiService;
+use App\Services\FreshdeskGroupSyncService;
+use App\Services\Queue\TicketEventOrderService;
+use App\Services\Queue\TicketLogicOutboxService;
+use App\Services\Sla\BatchTicketEventService;
+use App\Services\Webhooks\DurableWebhookSpool;
+use App\Services\Webhooks\FreshdeskEventNormalizer;
 use Carbon\Carbon;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
@@ -29,8 +30,7 @@ class WebhookController extends Controller
         protected FreshdeskEventNormalizer $eventNormalizer,
         protected DurableWebhookSpool $webhookSpool,
         protected FreshdeskGroupSyncService $groupSync
-    ) {
-    }
+    ) {}
 
     /**
      * Handle incoming Freshdesk webhook events.
@@ -39,7 +39,7 @@ class WebhookController extends Controller
     {
         $correlationId = $this->resolveCorrelationId($request->header('X-Correlation-ID'));
 
-        if (!config('freshdesk_spool.enabled')) {
+        if (! config('freshdesk_spool.enabled')) {
             return $this->processPersistedFreshdeskTicketEvent($request, $correlationId);
         }
 
@@ -70,8 +70,7 @@ class WebhookController extends Controller
     public function processPersistedFreshdeskTicketEvent(
         FreshdeskWebhookRequest $request,
         ?string $receiptId = null
-    ): JsonResponse
-    {
+    ): JsonResponse {
         $correlationId = $this->resolveCorrelationId(
             $receiptId ?? $request->header('X-Correlation-ID')
         );
@@ -88,6 +87,7 @@ class WebhookController extends Controller
 
             if (Cache::has("migration_lock_{$ticketId}")) {
                 Log::info("Migration Lock: Webhook ignored for ticket {$ticketId}");
+
                 return response()->json([
                     'success' => true,
                     'ignored' => true,
@@ -108,7 +108,7 @@ class WebhookController extends Controller
                     $goLiveTimestamp = Carbon::parse(config('freshdesk.go_live_timestamp'));
 
                     if ($ticketCreatedAt->lessThan($goLiveTimestamp)) {
-                        Log::info("Webhook Phase 1 Filter: Ignored legacy ticket created before Go-Live", [
+                        Log::info('Webhook Phase 1 Filter: Ignored legacy ticket created before Go-Live', [
                             'ticket_id' => $ticketId,
                             'created_at' => $ticketCreatedAt->toIso8601String(),
                             'go_live_timestamp' => $goLiveTimestamp->toIso8601String(),
@@ -123,7 +123,6 @@ class WebhookController extends Controller
                 }
             }
 
-
             $normalizedEvent = $this->eventNormalizer->normalize(array_merge(
                 $validated,
                 ['ticket' => $request->input('ticket')]
@@ -136,8 +135,8 @@ class WebhookController extends Controller
                 || $request->has('raw_payload.ticket')
                 || $request->has('ticket');
 
-            if (!TicketEvent::isSupportedType($eventType)) {
-                Log::info("Webhook ignored: unsupported event type", [
+            if (! TicketEvent::isSupportedType($eventType)) {
+                Log::info('Webhook ignored: unsupported event type', [
                     'event_type' => $eventType,
                     'ticket_id' => $ticketId,
                 ]);
@@ -152,12 +151,12 @@ class WebhookController extends Controller
             $ticket = Ticket::where('ticket_id', $ticketId)->first();
             $oldValues = $ticket ? $ticket->toArray() : [];
             $incomingUpdatedAt = Carbon::parse($ticketData['updated_at'] ?? $eventTimestamp)->utc();
-            $shouldApplySnapshot = !$ticket
-                || !$ticket->fd_updated_at
+            $shouldApplySnapshot = ! $ticket
+                || ! $ticket->fd_updated_at
                 || $incomingUpdatedAt->gte($ticket->fd_updated_at);
 
             if (empty($ticketData) && $ticket) {
-                Log::info("ticket_data is empty, using existing ticket from DB", [
+                Log::info('ticket_data is empty, using existing ticket from DB', [
                     'ticket_id' => $ticketId,
                 ]);
                 $ticketData = [
@@ -181,13 +180,11 @@ class WebhookController extends Controller
             );
             $groupName = $ticketData['group_name'] ?? null;
 
-            if ($groupId && !$groupName) {
+            if ($groupId && ! $groupName) {
                 $groupName = $this->freshdeskService->resolveGroupName($groupId);
             }
 
-
-
-            Log::debug("WebhookController: Payload received", [
+            Log::debug('WebhookController: Payload received', [
                 'ticket_id' => $ticketId,
                 'event_type' => $eventType,
                 'correlation_id' => $correlationId,
@@ -206,17 +203,15 @@ class WebhookController extends Controller
                 }
             }
 
-            $isDueDriven = ($processingModeFromWebhook === 'due-driven');
-
             if ($processingModeFromWebhook !== null) {
-                Log::info("WebhookController: Detected Processing Mode", [
+                Log::info('WebhookController: Observed Processing Mode', [
                     'ticket_id' => $ticketId,
                     'processing_mode' => $processingModeFromWebhook,
-                    'is_due_driven' => $isDueDriven
+                    'mode_transition_deferred' => true,
                 ]);
             }
 
-            if ($hasIncomingTicketData && !empty($ticketData) && $shouldApplySnapshot) {
+            if ($hasIncomingTicketData && ! empty($ticketData) && $shouldApplySnapshot) {
                 $incomingData = [
                     'subject' => $ticketData['subject'] ?? null,
                     'status' => $status,
@@ -236,34 +231,19 @@ class WebhookController extends Controller
                 );
 
                 $ticket->refresh();
-                if ($processingModeFromWebhook !== null) {
-                    $ticket->getOrCreateTtrMetric()->update([
-                        'processing_mode' => $isDueDriven ? 'due-driven' : 'priority-driven',
-                    ]);
-                }
-            } elseif ($ticket && $processingModeFromWebhook !== null && $shouldApplySnapshot) {
-                $ticket->getOrCreateTtrMetric()->update([
-                    'processing_mode' => $isDueDriven ? 'due-driven' : 'priority-driven',
-                ]);
-
-                Log::info("WebhookController: Updated only due-driven flag", [
-                    'ticket_id' => $ticketId,
-                    'flag' => $isDueDriven
-                ]);
             }
 
             if ($ticket) {
-                Log::info("WebhookController: Ticket State Saved", [
+                Log::info('WebhookController: Ticket State Saved', [
                     'ticket_id' => $ticket->ticket_id,
                     'processing_mode' => $ticket->getOrCreateTtrMetric()->processing_mode,
-                    'priority' => $ticket->priority
+                    'priority' => $ticket->priority,
                 ]);
             }
 
-
             $normalizedChanges = [];
 
-            if (!empty($changes) && isset($changes[0]['field'])) {
+            if (! empty($changes) && isset($changes[0]['field'])) {
                 $normalizedChanges = $changes;
             } else {
                 $fieldsToTrack = [
@@ -278,7 +258,7 @@ class WebhookController extends Controller
                         $normalizedChanges[] = [
                             'field' => $field,
                             'old_value' => $oldValue,
-                            'new_value' => $newValue
+                            'new_value' => $newValue,
                         ];
                     }
                 }
@@ -313,7 +293,7 @@ class WebhookController extends Controller
             ]);
 
             $eventDataPayload = ['ticket_data' => $enrichedTicketData];
-            if (!empty($validated['conversation_data'])) {
+            if (! empty($validated['conversation_data'])) {
                 $eventDataPayload['conversation_data'] = $validated['conversation_data'];
             }
 
@@ -336,7 +316,7 @@ class WebhookController extends Controller
 
             if ($existingTicketEvent) {
                 $this->repairLogicOutboxForDuplicate($existingTicketEvent);
-                Log::info("Webhook duplicate ignored", [
+                Log::info('Webhook duplicate ignored', [
                     'event_id' => $existingTicketEvent->id,
                     'event_type' => $eventType,
                     'ticket_id' => $ticketId,
@@ -378,7 +358,7 @@ class WebhookController extends Controller
             ], 422);
         } catch (\Throwable $e) {
             report($e);
-            Log::error("Webhook processing error", [
+            Log::error('Webhook processing error', [
                 'error' => $e->getMessage(),
                 'exception_class' => $e::class,
                 'file' => $e->getFile(),
@@ -414,15 +394,12 @@ class WebhookController extends Controller
             'received_at' => now(),
         ]);
 
-        $replayRequired = TicketEvent::query()
-            ->where('ticket_id', $ticketId)
-            ->where('status', TicketEvent::STATUS_PROCESSED)
-            ->where('event_timestamp', '>', Carbon::parse($eventTimestamp))
-            ->exists();
+        $replayRequired = app(TicketEventOrderService::class)
+            ->hasProcessedSuccessor($event);
 
         app(TicketLogicOutboxService::class)->requestForEvent($event, $replayRequired);
 
-        Log::info("Webhook persisted and logic outbox requested", [
+        Log::info('Webhook persisted and logic outbox requested', [
             'event_id' => $event->id,
             'event_type' => $eventType,
             'ticket_id' => $ticketId,
@@ -461,7 +438,7 @@ class WebhookController extends Controller
                         $existingTicketEvent->save();
                         $this->repairLogicOutboxForDuplicate($existingTicketEvent);
 
-                        Log::info("Webhook duplicate ignored for agent_replied", [
+                        Log::info('Webhook duplicate ignored for agent_replied', [
                             'event_id' => $existingTicketEvent->id,
                             'event_type' => $eventType,
                             'ticket_id' => $ticketId,
@@ -490,7 +467,7 @@ class WebhookController extends Controller
                     ], 200);
                 });
         } catch (LockTimeoutException $exception) {
-            Log::warning("Timed out waiting for agent_replied dedupe lock", [
+            Log::warning('Timed out waiting for agent_replied dedupe lock', [
                 'ticket_id' => $ticketId,
                 'event_timestamp' => $eventTimestamp,
             ]);
@@ -507,6 +484,7 @@ class WebhookController extends Controller
                     is_array($existing[$key] ?? null) ? $existing[$key] : [],
                     $value
                 );
+
                 continue;
             }
 
@@ -522,14 +500,14 @@ class WebhookController extends Controller
 
     protected function repairLogicOutboxForDuplicate(TicketEvent $event): void
     {
-        if (!in_array($event->status, [TicketEvent::STATUS_PENDING, TicketEvent::STATUS_QUEUED], true)) {
+        if (! in_array($event->status, [TicketEvent::STATUS_PENDING, TicketEvent::STATUS_QUEUED], true)) {
             return;
         }
 
-        $outboxExists = \App\Models\TicketLogicOutbox::query()
+        $outboxExists = TicketLogicOutbox::query()
             ->where('ticket_id', $event->ticket_id)
             ->exists();
-        if ($event->logic_generation === null || !$outboxExists) {
+        if ($event->logic_generation === null || ! $outboxExists) {
             app(TicketLogicOutboxService::class)->requestForEvent($event, false);
         }
     }
@@ -574,6 +552,7 @@ class WebhookController extends Controller
                     'old_value' => $this->normalizeGroupIdValue($change['old_value'] ?? ($oldValues['group_id'] ?? null)),
                     'new_value' => $this->normalizeGroupIdValue($change['new_value'] ?? $groupId),
                 ];
+
                 continue;
             }
 
@@ -589,6 +568,7 @@ class WebhookController extends Controller
                         ),
                     ];
                 }
+
                 continue;
             }
 
@@ -625,8 +605,7 @@ class WebhookController extends Controller
     public function handleBatchEvents(
         BatchFreshdeskWebhookRequest $request,
         BatchTicketEventService $batchService
-    ): JsonResponse
-    {
+    ): JsonResponse {
         $correlationId = $this->resolveCorrelationId($request->header('X-Correlation-ID'));
 
         try {

@@ -9,9 +9,12 @@ use App\Models\Ticket;
 use App\Models\TicketDueDateChange;
 use App\Models\TicketEvent;
 use App\Models\TicketHistory;
+use App\Models\TicketSlaStage;
+use App\Models\TicketSlaStageMetric;
 use App\Services\FreshdeskApiService;
 use App\Services\Sla\AppTimerSyncService;
 use App\Services\Sla\DueDateChangedHandler;
+use App\Services\Sla\PriorityChangedHandler;
 use App\Services\Sla\RequesterRepliedHandler;
 use App\Services\Sla\SlaInitializationService;
 use App\Services\Sla\SlaStageService;
@@ -225,6 +228,7 @@ class ReleaseOneSafetyFixesTest extends TestCase
             'processing_mode' => 'priority-driven',
             'latest_due_date_ttr' => '2026-08-05T08:00:00Z',
         ]);
+        $this->appDueDateOperation($ticket, '2026-08-04T08:00:00Z', 'mode-transition');
         $event = TicketEvent::create([
             'ticket_id' => $ticket->ticket_id,
             'idempotency_key' => hash('sha256', 'due-driven-event'),
@@ -251,8 +255,10 @@ class ReleaseOneSafetyFixesTest extends TestCase
         $initialization->shouldReceive('ensureSlaInitialized')->once();
         $timeline = Mockery::mock(TimelineService::class);
         $timeline->shouldReceive('appendTicketEventLog')->once();
+        $timerService = Mockery::mock(TimerService::class)->shouldIgnoreMissing();
+        $timerService->shouldReceive('calculateTtrUsedSeconds')->once()->andReturn(0);
         $handler = new DueDateChangedHandler(
-            Mockery::mock(TimerService::class),
+            $timerService,
             $initialization,
             $timeline,
             Mockery::mock(SlaStageService::class)
@@ -261,6 +267,302 @@ class ReleaseOneSafetyFixesTest extends TestCase
         $handler->handle($ticket->ticket_id, $event->getTicketData(), $event->getFieldChanges(), $event);
 
         $this->assertSame('due-driven', $ticket->getOrCreateTtrMetric()->fresh()->processing_mode);
+    }
+
+    public function test_non_app_due_date_change_keeps_priority_driven_mode(): void
+    {
+        $ticket = Ticket::create([
+            'ticket_id' => 18326,
+            'status' => 'Open',
+            'priority' => 'High',
+            'ticket_type' => 'NO_POLICY',
+            'fd_created_at' => '2026-09-21T02:08:49Z',
+        ]);
+        $ticket->getOrCreateTtrMetric()->update([
+            'processing_mode' => 'priority-driven',
+            'total_seconds' => 1209600,
+            'latest_due_date_ttr' => '2026-10-05T02:08:49Z',
+        ]);
+        $event = $this->dueDateEvent(
+            $ticket,
+            'priority-derived-due-date',
+            '2026-10-05T02:08:49Z',
+            '2026-09-22T02:08:50Z'
+        );
+
+        app(DueDateChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $event->getTicketData(),
+            $event->getFieldChanges(),
+            $event
+        );
+
+        $metric = $ticket->getOrCreateTtrMetric()->fresh();
+        $this->assertSame('priority-driven', $metric->processing_mode);
+        $this->assertSame('2026-09-22T02:08:50+00:00', $metric->latest_due_date_ttr->toIso8601String());
+        $this->assertNull($metric->mode_switched_at);
+        $this->assertDatabaseCount('ticket_sla_stages', 0);
+        $this->assertDatabaseCount('ticket_due_date_changed', 0);
+    }
+
+    public function test_priority_generated_due_date_reconciles_open_priority_stage_without_creating_another_stage(): void
+    {
+        $initialPolicy = SlaPolicy::create([
+            'ticket_type' => 'VIP',
+            'priority' => 'Urgent',
+            'version' => 1,
+            'total_seconds' => 21600,
+            'l1_seconds' => 3600,
+            'l2_seconds' => 3600,
+            'l3_seconds' => 7200,
+            'l4_seconds' => 7200,
+            'rt_seconds' => 7200,
+        ]);
+        $vipHighPolicy = SlaPolicy::create([
+            'ticket_type' => 'VIP',
+            'priority' => 'High',
+            'version' => 1,
+            'total_seconds' => 86400,
+            'l1_seconds' => 7200,
+            'l2_seconds' => 14400,
+            'l3_seconds' => 21600,
+            'l4_seconds' => 43200,
+            'rt_seconds' => 28800,
+        ]);
+        $vvipHighPolicy = SlaPolicy::create([
+            'ticket_type' => 'VVIP SLA',
+            'priority' => 'High',
+            'version' => 1,
+            'total_seconds' => 28800,
+            'l1_seconds' => 3600,
+            'l2_seconds' => 3600,
+            'l3_seconds' => 7200,
+            'l4_seconds' => 14400,
+            'rt_seconds' => 14400,
+        ]);
+
+        $ticket = Ticket::create([
+            'ticket_id' => 19594,
+            'status' => 'Open',
+            'priority' => 'Urgent',
+            'ticket_type' => 'VIP',
+            'fd_created_at' => '2026-09-26T09:56:47Z',
+        ]);
+        $ticket->getOrCreateTtrMetric()->update([
+            'total_seconds' => $initialPolicy->total_seconds,
+            'used_seconds' => 0,
+            'processing_mode' => 'priority-driven',
+            'original_due_date_ttr' => '2026-09-26T15:56:47Z',
+            'latest_due_date_ttr' => '2026-09-26T15:56:47Z',
+        ]);
+        $ticket->getOrCreateFirstResponseMetric()->update([
+            'total_seconds' => $initialPolicy->rt_seconds,
+            'used_seconds' => 0,
+            'status' => 'running',
+            'started_at' => '2026-09-26T09:56:47Z',
+            'original_due_date_rt' => '2026-09-26T11:56:47Z',
+            'latest_due_date_rt' => '2026-09-26T11:56:47Z',
+        ]);
+
+        $createdEvent = TicketEvent::create([
+            'ticket_id' => $ticket->ticket_id,
+            'idempotency_key' => hash('sha256', '19594-created'),
+            'event_type' => TicketEvent::EVENT_TICKET_CREATED,
+            'event_data' => ['ticket_data' => ['priority' => 'Urgent', 'ticket_type' => 'VIP']],
+            'field_changes' => [],
+            'status' => TicketEvent::STATUS_PROCESSED,
+            'event_timestamp' => '2026-09-26T09:56:47Z',
+            'received_at' => now(),
+        ]);
+        $initialStage = TicketSlaStage::create([
+            'ticket_id' => $ticket->ticket_id,
+            'sla_policy_id' => $initialPolicy->id,
+            'sequence_number' => 1,
+            'priority_stage_number' => 1,
+            'trigger_type' => 'initial',
+            'priority' => 'Urgent',
+            'processing_mode' => 'priority-driven',
+            'opened_at' => '2026-09-26T09:56:47Z',
+            'opened_by_event_id' => $createdEvent->id,
+        ]);
+        foreach ([
+            ['type' => 'ttr', 'goal' => 21600, 'due' => '2026-09-26T15:56:47Z'],
+            ['type' => 'rt', 'goal' => 7200, 'due' => '2026-09-26T11:56:47Z'],
+        ] as $metric) {
+            TicketSlaStageMetric::create([
+                'ticket_sla_stage_id' => $initialStage->id,
+                'metric_type' => $metric['type'],
+                'sla_goal_seconds' => $metric['goal'],
+                'used_before_seconds' => 0,
+                'effective_sla_seconds' => $metric['goal'],
+                'standard_due_at' => $metric['due'],
+                'adjusted_due_at' => $metric['due'],
+            ]);
+        }
+
+        $priorityEvent = TicketEvent::create([
+            'ticket_id' => $ticket->ticket_id,
+            'idempotency_key' => hash('sha256', '19594-priority-high'),
+            'event_type' => TicketEvent::EVENT_PRIORITY_CHANGED,
+            'event_data' => ['ticket_data' => ['priority' => 'High']],
+            'field_changes' => [[
+                'field' => 'priority',
+                'old_value' => 'Urgent',
+                'new_value' => 'High',
+            ]],
+            'status' => TicketEvent::STATUS_PROCESSING,
+            'event_timestamp' => '2026-09-26T09:56:47Z',
+            'received_at' => now(),
+        ]);
+        app(PriorityChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $priorityEvent->getTicketData(),
+            $priorityEvent->getFieldChanges(),
+            $priorityEvent
+        );
+
+        $this->assertSame($vipHighPolicy->id, TicketSlaStage::query()->latest('sequence_number')->value('sla_policy_id'));
+
+        $dueEvent = TicketEvent::create([
+            'ticket_id' => $ticket->ticket_id,
+            'idempotency_key' => hash('sha256', '19594-system-due-high'),
+            'event_type' => TicketEvent::EVENT_DUE_DATE_CHANGED,
+            'event_data' => ['ticket_data' => [
+                'priority' => null,
+                'ticket_type' => 'VVIP SLA',
+                'due_by' => '2026-09-26T17:56:47Z',
+                'fr_due_by' => '2026-09-26T13:56:47Z',
+                'custom_fields' => [],
+            ]],
+            'field_changes' => [
+                ['field' => 'ticket_type', 'old_value' => 'VIP', 'new_value' => 'VVIP SLA'],
+                ['field' => 'due_by', 'old_value' => '2026-09-26T15:56:47Z', 'new_value' => '2026-09-26T17:56:47Z'],
+            ],
+            'status' => TicketEvent::STATUS_PROCESSING,
+            'event_timestamp' => '2026-09-26T09:56:47Z',
+            'received_at' => now(),
+        ]);
+        app(DueDateChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $dueEvent->getTicketData(),
+            $dueEvent->getFieldChanges(),
+            $dueEvent
+        );
+
+        $stages = TicketSlaStage::query()->where('ticket_id', $ticket->ticket_id)->orderBy('sequence_number')->get();
+        $activeStage = $stages->last()->load('metrics');
+
+        $this->assertCount(2, $stages);
+        $this->assertSame('priority_change', $activeStage->trigger_type);
+        $this->assertSame('High', $activeStage->priority);
+        $this->assertSame($vvipHighPolicy->id, $activeStage->sla_policy_id);
+        $this->assertSame(28800, $activeStage->metrics->firstWhere('metric_type', 'ttr')->sla_goal_seconds);
+        $this->assertSame(14400, $activeStage->metrics->firstWhere('metric_type', 'rt')->sla_goal_seconds);
+        $this->assertDatabaseCount('ticket_due_date_changed', 0);
+        $this->assertSame('priority-driven', $ticket->getOrCreateTtrMetric()->fresh()->processing_mode);
+    }
+
+    public function test_due_driven_marker_without_matching_app_operation_does_not_switch_mode(): void
+    {
+        $ticket = Ticket::create([
+            'ticket_id' => 18327,
+            'status' => 'Open',
+            'priority' => 'High',
+            'ticket_type' => 'NO_POLICY',
+            'fd_created_at' => '2026-09-21T02:08:49Z',
+        ]);
+        $ticket->getOrCreateTtrMetric()->update([
+            'processing_mode' => 'priority-driven',
+            'latest_due_date_ttr' => '2026-09-22T02:08:49Z',
+        ]);
+        $event = $this->dueDateEvent(
+            $ticket,
+            'untrusted-due-driven-marker',
+            '2026-09-22T02:08:49Z',
+            '2026-09-23T02:08:49Z',
+            'due-driven'
+        );
+
+        app(DueDateChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $event->getTicketData(),
+            $event->getFieldChanges(),
+            $event
+        );
+
+        $this->assertSame('priority-driven', $ticket->getOrCreateTtrMetric()->fresh()->processing_mode);
+    }
+
+    public function test_noop_app_due_date_change_does_not_switch_mode_or_recalculate(): void
+    {
+        $ticket = Ticket::create([
+            'ticket_id' => 18328,
+            'status' => 'Open',
+            'priority' => 'High',
+            'ticket_type' => 'NO_POLICY',
+            'fd_created_at' => '2026-09-21T02:08:49Z',
+        ]);
+        $ticket->getOrCreateTtrMetric()->update([
+            'processing_mode' => 'priority-driven',
+            'total_seconds' => 86400,
+            'latest_due_date_ttr' => '2026-09-22T02:08:49Z',
+        ]);
+        $this->appDueDateOperation($ticket, '2026-09-22T02:08:49Z', 'noop');
+        $event = $this->dueDateEvent(
+            $ticket,
+            'noop-app-due-date',
+            '2026-09-22T02:08:49Z',
+            '2026-09-22T02:08:49Z',
+            'due-driven'
+        );
+
+        app(DueDateChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $event->getTicketData(),
+            $event->getFieldChanges(),
+            $event
+        );
+
+        $metric = $ticket->getOrCreateTtrMetric()->fresh();
+        $this->assertSame('priority-driven', $metric->processing_mode);
+        $this->assertSame(86400, $metric->total_seconds);
+        $this->assertDatabaseCount('ticket_sla_stages', 0);
+    }
+
+    public function test_due_driven_mode_is_terminal(): void
+    {
+        $ticket = Ticket::create([
+            'ticket_id' => 18329,
+            'status' => 'Open',
+            'priority' => 'High',
+            'ticket_type' => 'NO_POLICY',
+            'fd_created_at' => '2026-09-21T02:08:49Z',
+        ]);
+        $ticket->getOrCreateTtrMetric()->update([
+            'processing_mode' => 'due-driven',
+            'latest_due_date_ttr' => '2026-09-22T02:08:49Z',
+            'mode_switched_at' => '2026-09-21T03:00:00Z',
+            'used_seconds_at_mode_switch' => 3000,
+        ]);
+        $event = $this->dueDateEvent(
+            $ticket,
+            'attempted-mode-downgrade',
+            '2026-09-22T02:08:49Z',
+            '2026-09-23T02:08:49Z',
+            'priority-driven'
+        );
+
+        app(DueDateChangedHandler::class)->handle(
+            $ticket->ticket_id,
+            $event->getTicketData(),
+            $event->getFieldChanges(),
+            $event
+        );
+
+        $metric = $ticket->getOrCreateTtrMetric()->fresh();
+        $this->assertSame('due-driven', $metric->processing_mode);
+        $this->assertNotNull($metric->mode_switched_at);
+        $this->assertSame(3000, $metric->used_seconds_at_mode_switch);
     }
 
     public function test_due_date_stage_records_custom_fields_from_event_payload(): void
@@ -289,6 +591,7 @@ class ReleaseOneSafetyFixesTest extends TestCase
             'latest_due_date_ttr' => '2026-08-02T10:47:22Z',
             'total_seconds' => 28800,
         ]);
+        $this->appDueDateOperation($ticket, '2026-08-08T16:59:00Z', 'stage-custom-fields');
 
         $event = TicketEvent::create([
             'ticket_id' => $ticket->ticket_id,
@@ -334,6 +637,54 @@ class ReleaseOneSafetyFixesTest extends TestCase
         $change = TicketDueDateChange::query()->where('ticket_id', $ticket->ticket_id)->firstOrFail();
         $this->assertSame('Investigation', $change->processing_phase);
         $this->assertSame('Phase changed', $change->reason_code);
+    }
+
+    private function appDueDateOperation(Ticket $ticket, string $newDueDate, string $key): FreshdeskOutboundOperation
+    {
+        return FreshdeskOutboundOperation::create([
+            'operation_id' => (string) Str::uuid(),
+            'idempotency_key' => "change-due-date:{$key}",
+            'ticket_id' => $ticket->ticket_id,
+            'operation_type' => 'change_due_date',
+            'coalesce_key' => 'change_due_date',
+            'generation' => 0,
+            'sync_epoch' => 0,
+            'operation_version' => 1,
+            'payload' => ['new_due_date' => $newDueDate],
+            'state' => 'completed',
+            'available_at' => now(),
+            'completed_at' => now(),
+        ]);
+    }
+
+    private function dueDateEvent(
+        Ticket $ticket,
+        string $key,
+        string $oldDue,
+        string $newDue,
+        ?string $processingMode = null
+    ): TicketEvent {
+        $customFields = $processingMode === null
+            ? []
+            : ['cf_processing_mode' => $processingMode];
+
+        return TicketEvent::create([
+            'ticket_id' => $ticket->ticket_id,
+            'idempotency_key' => hash('sha256', $key),
+            'event_type' => TicketEvent::EVENT_DUE_DATE_CHANGED,
+            'event_data' => ['ticket_data' => [
+                'due_by' => $newDue,
+                'custom_fields' => $customFields,
+            ]],
+            'field_changes' => [[
+                'field' => 'due_by',
+                'old_value' => $oldDue,
+                'new_value' => $newDue,
+            ]],
+            'status' => TicketEvent::STATUS_PROCESSING,
+            'event_timestamp' => '2026-09-21T03:00:00Z',
+            'received_at' => now(),
+        ]);
     }
 
     private function event(Ticket $ticket, string $key, string $occurredAt): TicketEvent
