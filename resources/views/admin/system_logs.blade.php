@@ -5,8 +5,7 @@
 @section('content')
     @php
         $statistics = $result['statistics'];
-        $criticalCount = ($statistics['EMERGENCY'] ?? 0) + ($statistics['ALERT'] ?? 0) + ($statistics['CRITICAL'] ?? 0);
-        $errorCount = $statistics['ERROR'] ?? 0;
+        $errorCount = ($statistics['EMERGENCY'] ?? 0) + ($statistics['ALERT'] ?? 0) + ($statistics['CRITICAL'] ?? 0) + ($statistics['ERROR'] ?? 0);
         $warningCount = $statistics['WARNING'] ?? 0;
         $infoCount = ($statistics['NOTICE'] ?? 0) + ($statistics['INFO'] ?? 0) + ($statistics['DEBUG'] ?? 0);
         $componentLabels = [
@@ -160,11 +159,7 @@
             </div>
         </form>
 
-        <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <div class="rounded-xl border border-rose-200 bg-rose-50 p-3">
-                <div class="text-[10px] font-bold uppercase text-rose-500">Critical</div>
-                <div class="mt-1 font-mono text-xl font-extrabold text-rose-700">{{ number_format($criticalCount) }}</div>
-            </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div class="rounded-xl border border-red-200 bg-red-50 p-3">
                 <div class="text-[10px] font-bold uppercase text-red-500">Error</div>
                 <div class="mt-1 font-mono text-xl font-extrabold text-red-700">{{ number_format($errorCount) }}</div>
@@ -174,7 +169,7 @@
                 <div class="mt-1 font-mono text-xl font-extrabold text-amber-700">{{ number_format($warningCount) }}</div>
             </div>
             <div class="rounded-xl border border-sky-200 bg-sky-50 p-3">
-                <div class="text-[10px] font-bold uppercase text-sky-500">Info/Debug</div>
+                <div class="text-[10px] font-bold uppercase text-sky-500">Info</div>
                 <div class="mt-1 font-mono text-xl font-extrabold text-sky-700">{{ number_format($infoCount) }}</div>
             </div>
         </div>
