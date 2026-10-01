@@ -118,11 +118,9 @@
                     <select id="log-level" name="level"
                         class="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 outline-none focus:border-sky-400">
                         <option value="" {{ $level === '' ? 'selected' : '' }}>Tất cả mức độ</option>
-                        <option value="ERRORS" {{ $level === 'ERRORS' ? 'selected' : '' }}>Chỉ lỗi nghiêm trọng</option>
-                        @foreach(['CRITICAL', 'ERROR', 'WARNING', 'NOTICE', 'INFO', 'DEBUG'] as $levelOption)
-                            <option value="{{ $levelOption }}" {{ $level === $levelOption ? 'selected' : '' }}>{{ $levelOption }}
-                            </option>
-                        @endforeach
+                        <option value="ERROR" {{ $level === 'ERROR' ? 'selected' : '' }}>ERROR</option>
+                        <option value="WARNING" {{ $level === 'WARNING' ? 'selected' : '' }}>WARNING</option>
+                        <option value="INFO" {{ $level === 'INFO' ? 'selected' : '' }}>INFO</option>
                     </select>
                 </div>
 

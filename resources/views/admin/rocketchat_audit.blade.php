@@ -91,7 +91,6 @@
                         <th class="px-4 py-3 whitespace-nowrap">Mã tin nhắn</th>
                         <th class="px-4 py-3 whitespace-nowrap">Số lần thử</th>
                         <th class="px-4 py-3 whitespace-nowrap">Thời gian gửi</th>
-                        <th class="px-4 py-3 text-right whitespace-nowrap">Thao tác</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100 font-mono text-xs">
@@ -115,22 +114,10 @@
                             <td class="px-4 py-3 text-slate-500">{{ $log->rocketchat_message_id ? Str::limit($log->rocketchat_message_id, 12) : '--' }}</td>
                             <td class="px-4 py-3">{{ $log->attempt_count }}</td>
                             <td class="px-4 py-3 text-slate-500">{{ $log->formatted_attempted_at }}</td>
-                            <td class="px-4 py-3 text-right" onclick="event.stopPropagation()">
-                                @if($log->status === 'FAILED' || $log->status === 'UNKNOWN')
-                                    <form action="{{ route('admin.rocketchat_audit.retry', $log->delivery_id) }}" method="POST" class="inline">
-                                        @csrf
-                                        <button type="submit" onclick="return confirm('Bạn có chắc muốn thử gửi lại cảnh báo này không?')" class="bg-amber-500 hover:bg-amber-600 text-white px-2.5 py-1 rounded text-[11px] font-sans font-semibold transition-colors shadow-xs">
-                                            <i class="fa-solid fa-rotate-right mr-1"></i> Gửi lại
-                                        </button>
-                                    </form>
-                                @else
-                                    <span class="text-slate-400 text-[11px] font-sans">N/A</span>
-                                @endif
-                            </td>
                         </tr>
                         <!-- Expandable Details Accordion -->
                         <tr id="details-row-{{ $loop->index }}" class="hidden bg-slate-50/90 font-sans">
-                            <td colspan="9" class="p-4 border-l-4 border-sky-600">
+                            <td colspan="8" class="p-4 border-l-4 border-sky-600">
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                                     <div>
                                         <span class="text-slate-500 font-bold uppercase block mb-1">Mã Lượt Gửi Đầy Đủ (Delivery ID):</span>
@@ -169,7 +156,7 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="9" class="px-4 py-8 text-center text-slate-400 font-sans">
+                            <td colspan="8" class="px-4 py-8 text-center text-slate-400 font-sans">
                                 @if(isset($dbError) && $dbError)
                                     <div class="max-w-md mx-auto">
                                         <i class="fa-solid fa-triangle-exclamation text-amber-500 text-2xl mb-2"></i>
